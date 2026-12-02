@@ -218,7 +218,12 @@ leniently; a response without either window shows `Unexpected response`.
 
 - The key polls every 5 minutes while it is in use.
 - On HTTP 429 the poll backs off, doubling from 5 minutes up to a 30 minute cap,
-  and returns to 5 minutes after a good response.
+  or longer when the server's `Retry-After` asks for it (up to 6 hours), and
+  returns to 5 minutes after a good response. A tap does not ask again while the
+  backoff lasts.
+- The last values and the backoff are kept in `usage-state.json` in the plugin's
+  folder, so a restart, or a usage key coming back on screen, shows the
+  last values and does not ask again before the next poll is due.
 - On any failure the last good values stay on the keys, marked `! stale` where the
   reset time normally is. With no values yet the keys show a dash and a short
   error.
