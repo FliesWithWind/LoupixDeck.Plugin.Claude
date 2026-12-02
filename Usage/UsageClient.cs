@@ -200,6 +200,10 @@ internal sealed class UsageClient : IDisposable
                 }
                 else if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
                 {
+                    // The server's own reason tells an expired sign-in from a refused endpoint or scope.
+                    var reason = ErrorMessage(await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+                    _logger.Warn($"Usage endpoint refused the token from {source} (HTTP {(int)response.StatusCode})" +
+                                 (reason is null ? string.Empty : $": {reason}"));
                     next = previous with { Error = "Sign in to Claude Code again", FetchedAt = DateTimeOffset.Now };
                 }
                 else if (!response.IsSuccessStatusCode)
@@ -242,6 +246,25 @@ internal sealed class UsageClient : IDisposable
         Persist();
         if (changed) Changed?.Invoke();
         return next;
+    }
+
+    /// <summary>The <c>error.message</c> of an API error body, shortened; null when there is none.</summary>
+    private static string? ErrorMessage(string body)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            if (doc.RootElement.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object
+                && error.TryGetProperty("message", out var message) && message.GetString() is { Length: > 0 } text)
+            {
+                return text.Length > 200 ? text[..200] + "…" : text;
+            }
+        }
+        catch (JsonException)
+        {
+        }
+
+        return null;
     }
 
     /// <summary>The server's Retry-After (seconds or a date), capped at <see cref="MaxWait"/>; null when absent.</summary>
