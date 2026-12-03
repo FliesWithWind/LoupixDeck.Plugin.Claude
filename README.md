@@ -227,7 +227,10 @@ leniently; a response without either window shows `Unexpected response`.
 - On any failure the last good values stay on the keys, marked `! stale` where the
   reset time normally is. With no values yet the keys show a dash and a short
   error.
-- A 401 or 403 shows `Sign in to Claude Code again`.
+- A 401 or 403 shows `Sign in to Claude Code again`. The plugin never refreshes the
+  token itself; Claude Code does when it runs. While that error shows, the plugin
+  checks `~/.claude/.credentials.json` every 10 seconds and asks again as soon as
+  Claude Code has rewritten it, also after a restart.
 
 **Token lookup order:**
 

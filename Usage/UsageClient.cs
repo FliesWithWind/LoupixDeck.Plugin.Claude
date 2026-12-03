@@ -23,6 +23,12 @@ internal sealed class UsageClient : IDisposable
     // Upper bound for a server's Retry-After and for any wait read back from saved state (a clock change).
     private static readonly TimeSpan MaxWait = TimeSpan.FromHours(6);
 
+    // After the endpoint refused the token: how often the loop looks for a new one in the credentials file.
+    private static readonly TimeSpan CredentialsCheckInterval = TimeSpan.FromSeconds(10);
+
+    // The snapshot error for a refused token. Saved with the snapshot, so a restart keeps watching the file.
+    internal const string SignInError = "Sign in to Claude Code again";
+
     // A tap or the Test button within this time of a good response shows that response instead of asking again.
     private static readonly TimeSpan MinManualSpacing = TimeSpan.FromSeconds(60);
 
@@ -118,6 +124,23 @@ internal sealed class UsageClient : IDisposable
     }
 
     /// <summary>
+    /// Makes the next poll due now when Claude Code rewrote the credentials file (it signed in or refreshed
+    /// the token) after the request that was refused. A rate limit still holds the poll back.
+    /// </summary>
+    private void MarkDueIfCredentialsChanged()
+    {
+        var written = CredentialsWriteTime();
+        lock (_lock)
+        {
+            if (written is not { } w || _snapshot is not { Error: SignInError, FetchedAt: { } refusedAt }
+                || w <= refusedAt.UtcDateTime) return;
+            _snapshot = _snapshot with { FetchedAt = null };
+        }
+
+        _logger.Info("Claude Code credentials changed; asking for usage again");
+    }
+
+    /// <summary>
     /// How long until the next poll: one interval after the last request (at once if there was none),
     /// and not before a rate limit ends.
     /// </summary>
@@ -149,7 +172,12 @@ internal sealed class UsageClient : IDisposable
                 var wait = TimeUntilDue(DateTimeOffset.Now);
                 if (wait > TimeSpan.Zero)
                 {
-                    await Task.Delay(wait, ct).ConfigureAwait(false);
+                    // After a refused token, look for a refreshed one often instead of sleeping the whole interval.
+                    bool watching;
+                    lock (_lock) watching = _snapshot.Error == SignInError;
+                    await Task.Delay(watching && wait > CredentialsCheckInterval ? CredentialsCheckInterval : wait, ct)
+                        .ConfigureAwait(false);
+                    if (watching) MarkDueIfCredentialsChanged();
                     continue;
                 }
 
@@ -180,6 +208,7 @@ internal sealed class UsageClient : IDisposable
             {
                 using var request = new HttpRequestMessage(HttpMethod.Get, Endpoint);
                 request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                var sentAt = DateTimeOffset.Now;
                 using var response = await _http.SendAsync(request, ct).ConfigureAwait(false);
 
                 if (response.StatusCode == HttpStatusCode.TooManyRequests)
@@ -204,7 +233,8 @@ internal sealed class UsageClient : IDisposable
                     var reason = ErrorMessage(await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
                     _logger.Warn($"Usage endpoint refused the token from {source} (HTTP {(int)response.StatusCode})" +
                                  (reason is null ? string.Empty : $": {reason}"));
-                    next = previous with { Error = "Sign in to Claude Code again", FetchedAt = DateTimeOffset.Now };
+                    // The send time: a token refreshed while the request ran is newer than this, so it counts.
+                    next = previous with { Error = SignInError, FetchedAt = sentAt };
                 }
                 else if (!response.IsSuccessStatusCode)
                 {
@@ -246,6 +276,21 @@ internal sealed class UsageClient : IDisposable
         Persist();
         if (changed) Changed?.Invoke();
         return next;
+    }
+
+    /// <summary>The credentials file's write time, or null when it cannot be read.</summary>
+    private static DateTime? CredentialsWriteTime()
+    {
+        try
+        {
+            return File.Exists(CredentialSource.CredentialsFile)
+                ? File.GetLastWriteTimeUtc(CredentialSource.CredentialsFile)
+                : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
     }
 
     /// <summary>The <c>error.message</c> of an API error body, shortened; null when there is none.</summary>
